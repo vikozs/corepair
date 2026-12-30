@@ -1,4 +1,4 @@
-﻿name: release
+name: release
 
 # Publishes to PyPI when a version tag is pushed. No API token is stored
 # anywhere: PyPI verifies GitHub's OIDC identity at publish time.
@@ -6,14 +6,18 @@ on:
   push:
     tags: ["v*"]
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: { persist-credentials: false }
       - uses: actions/setup-python@v5
         with: { python-version: "3.12" }
-      - run: pip install build
+      - run: pip install build==1.6.1
       - run: python -m build
       - uses: actions/upload-artifact@v4
         with:

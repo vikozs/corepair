@@ -4,7 +4,7 @@ This module is the point of the project. The arithmetic is simple; what is
 non-obvious - and what people get wrong in both directions - is *what counts*:
 
 1. Only nodes that can run application workloads are subscribed. Control-plane
-   nodes are exempt. Infra nodes are exempt only if they are genuinely reserved
+   nodes are exempt while a taint keeps application pods off them. Infra nodes are exempt only if they are genuinely reserved
    for infrastructure (labelled AND tainted).
 
 2. A virtual core-pair covers 2 cores = 4 vCPU, and rounding happens
@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, Optional
 
 from .models import Node, NodeShape, SubscriptionModel, WorkloadDemand
 
@@ -144,7 +144,10 @@ def size_cluster(
     n_cpu = math.ceil(cpu_vcpu * factor / usable_cpu) if usable_cpu else 0
     n_mem = math.ceil(memory_gib * factor / usable_mem) if usable_mem else 0
     base = max(n_cpu, n_mem, 1)
-    binding = "memory" if n_mem >= n_cpu else "cpu"
+    # Compared before rounding: both may need the same number of whole nodes.
+    cpu_pressure = cpu_vcpu / usable_cpu if usable_cpu else 0.0
+    mem_pressure = memory_gib / usable_mem if usable_mem else 0.0
+    binding = "memory" if mem_pressure >= cpu_pressure else "cpu"
     return Sizing(
         shape=shape,
         nodes_for_cpu=n_cpu,
@@ -174,29 +177,43 @@ def units_for_sizing(sizing: Sizing, model: SubscriptionModel) -> int:
 
 @dataclass
 class DemandTotals:
+    """Sums over workloads. Usage is None when no workload was measured.
+
+    The ratios compare usage with the requests of the measured workloads only,
+    otherwise every unmeasured one would look like unused capacity.
+    """
+
     cpu_request_vcpu: float
-    cpu_usage_vcpu: float
+    cpu_usage_vcpu: Optional[float]
     mem_request_gib: float
-    mem_usage_gib: float
+    mem_usage_gib: Optional[float]
     workloads: int
+    measured_workloads: int
+    cpu_request_measured_vcpu: float
+    mem_request_measured_gib: float
 
     @property
-    def cpu_overcommit_ratio(self) -> float:
-        return self.cpu_request_vcpu / self.cpu_usage_vcpu if self.cpu_usage_vcpu else 0.0
+    def cpu_overcommit_ratio(self) -> Optional[float]:
+        return self.cpu_request_measured_vcpu / self.cpu_usage_vcpu if self.cpu_usage_vcpu else None
 
     @property
-    def mem_overcommit_ratio(self) -> float:
-        return self.mem_request_gib / self.mem_usage_gib if self.mem_usage_gib else 0.0
+    def mem_overcommit_ratio(self) -> Optional[float]:
+        return self.mem_request_measured_gib / self.mem_usage_gib if self.mem_usage_gib else None
 
 
 def totals(demands: Iterable[WorkloadDemand]) -> DemandTotals:
     d = list(demands)
+    cpu = [w for w in d if w.cpu_usage_p95_m is not None]
+    mem = [w for w in d if w.mem_usage_p95_mib is not None]
     return DemandTotals(
         cpu_request_vcpu=sum(w.total_cpu_request_m for w in d) / 1000.0,
-        cpu_usage_vcpu=sum(w.total_cpu_usage_m for w in d) / 1000.0,
+        cpu_usage_vcpu=sum(w.total_cpu_usage_m for w in cpu) / 1000.0 if cpu else None,
         mem_request_gib=sum(w.total_mem_request_mib for w in d) / 1024.0,
-        mem_usage_gib=sum(w.total_mem_usage_mib for w in d) / 1024.0,
+        mem_usage_gib=sum(w.total_mem_usage_mib for w in mem) / 1024.0 if mem else None,
         workloads=len(d),
+        measured_workloads=sum(1 for w in cpu if w.mem_usage_p95_mib is not None),
+        cpu_request_measured_vcpu=sum(w.total_cpu_request_m for w in cpu) / 1000.0,
+        mem_request_measured_gib=sum(w.total_mem_request_mib for w in mem) / 1024.0,
     )
 
 
@@ -210,13 +227,16 @@ def right_size(
     """Recommend requests as a margin over measured p95 usage.
 
     This is a deliberately conservative, transparent heuristic, not a
-    replacement for VPA. Where VPA recommendations are available, use those:
-    ``corepair measure`` reads them when the VPA CRD is present.
+    replacement for VPA. Where VPA recommendations are available, use those.
+    A workload that was not measured keeps the requests it has.
     """
     out = []
     for w in demands:
-        cpu = max(min_cpu_m, w.cpu_usage_p95_m * cpu_target_pct / 100.0)
-        mem = max(min_mem_mib, w.mem_usage_p95_mib * mem_target_pct / 100.0)
+        cpu, mem = w.cpu_request_m, w.mem_request_mib
+        if w.cpu_usage_p95_m is not None:
+            cpu = max(min_cpu_m, w.cpu_usage_p95_m * cpu_target_pct / 100.0)
+        if w.mem_usage_p95_mib is not None:
+            mem = max(min_mem_mib, w.mem_usage_p95_mib * mem_target_pct / 100.0)
         out.append(
             WorkloadDemand(
                 name=w.name,

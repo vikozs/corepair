@@ -33,9 +33,10 @@ def test_rounding_is_per_node_not_per_cluster():
     assert c.rounding_waste_vcpu == 20
 
 
-def test_control_plane_is_exempt():
+def test_tainted_control_plane_is_exempt():
     nodes = [
-        Node("m1", 8, 32, labels={"node-role.kubernetes.io/control-plane": ""}),
+        Node("m1", 8, 32, labels={"node-role.kubernetes.io/control-plane": ""},
+             taints=[{"key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule"}]),
         worker("w1", 8),
     ]
     c = count_cluster(nodes)
@@ -52,6 +53,42 @@ def test_schedulable_control_plane_is_not_exempt():
     subscribed, reason = n.subscription_status()
     assert subscribed
     assert "schedulable" in reason
+
+
+def test_control_plane_labels_alone_do_not_exempt():
+    """The taint decides, whatever other roles the node is labelled with."""
+    cp, infra = "node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/infra"
+    blocked = [{"key": cp, "effect": "NoSchedule"}]
+    assert Node("m1", 8, 32, labels={cp: ""}).subscription_status()[0]
+    assert Node("m2", 8, 32, labels={cp: "", infra: ""}).subscription_status()[0]
+    assert Node("m3", 8, 32, labels={cp: ""},
+                taints=[{"key": cp, "effect": "PreferNoSchedule"}]).subscription_status()[0]
+    assert not Node("m4", 8, 32, labels={cp: "", "node-role.kubernetes.io/worker": ""},
+                    taints=blocked).subscription_status()[0]
+
+
+def test_a_preference_is_not_an_infra_taint():
+    n = Node("i1", 8, 48, labels={"node-role.kubernetes.io/infra": ""},
+             taints=[{"key": "node-role.kubernetes.io/infra", "effect": "PreferNoSchedule"}])
+    assert n.subscription_status()[0]
+
+
+def test_binding_resource_is_decided_before_rounding():
+    shape = NodeShape(8, 32)
+    s = size_cluster(7, 2, shape, headroom_pct=0, ha_spare_nodes=0)
+    assert (s.nodes_for_cpu, s.nodes_for_memory, s.binding_resource) == (1, 1, "cpu")
+
+
+def test_unmeasured_workloads_do_not_change_the_ratio():
+    measured = WorkloadDemand("a", cpu_request_m=1000, cpu_usage_p95_m=500,
+                              mem_request_mib=1024, mem_usage_p95_mib=512)
+    other = WorkloadDemand("b", cpu_request_m=9000, mem_request_mib=9216)
+    t = totals([measured, other])
+    assert (t.workloads, t.measured_workloads) == (2, 1)
+    assert t.cpu_request_vcpu == pytest.approx(10.0)
+    assert t.cpu_overcommit_ratio == pytest.approx(2.0)
+    assert totals([other]).cpu_usage_vcpu is None
+    assert right_size([other])[0].cpu_request_m == 9000
 
 
 def test_infra_node_needs_the_taint_to_be_exempt():
