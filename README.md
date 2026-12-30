@@ -11,16 +11,14 @@ It is the missing step between `kubectl top` and a purchase order.
 
 ```console
 $ corepair audit
-Subscribed nodes : 9 / 12
-Core-pairs       : 22
-Rounding waste   : 6 vCPU paid for but not present
+Subscribed nodes : 6 / 10
+Core-pairs       : 12
+Rounding waste   : 2 vCPU paid for but not present
 
-FINDING  infra nodes without an infra taint (application pods can still land here,
-         so the exemption does not apply):
+FINDING  infra nodes without an infra taint (application pods can still land here, so the exemption does not apply):
   - infra-02: 2 core-pairs would be released by tainting it
 
-FINDING  node sizes that are not a multiple of 4 vCPU. Rounding is per node, so the
-         remainder is paid for and unusable:
+FINDING  node sizes that are not a multiple of 4 vCPU. Rounding is per node, so the remainder is paid for and unusable:
   - worker-05: 6 vCPU -> 2 core-pairs (2 vCPU wasted)
 ```
 
@@ -31,7 +29,7 @@ $ corepair cost --pricing pricing.yaml --units 32 --base-units 8
 |-----------------------------------------|-----------|-------------|----------|
 | All 32 units, 1y                         | 32        |      86,534 |   82,240 |
 | All 32 units, 3y                         | 32        |      71,424 |   68,077 |
-| Blended: 8 on 3y, 24 on 1y from year 2   | 32        |      63,317 |   59,259 |
+| Blended: 8 on 3y, 24 on 1y from year 2   | 32        |      61,553 |   57,579 |
 
 ### Where the multi-year saving actually comes from
 
@@ -74,13 +72,13 @@ pipx install corepair          # or: pip install corepair
 ```sh
 # 1. What do we actually run, versus what did we reserve?
 corepair measure --prometheus https://thanos-querier... --window 30d \
-                 --snapshot-out baseline.json
+                 --snapshot-out baseline.snapshot.json
 
 # 2. What are we subscribing that we needn't be?
 corepair audit
 
 # 3. What will the migration waves need, and when?
-corepair plan --plan plan.yaml
+corepair plan --plan plan.yaml --snapshot-in baseline.snapshot.json
 
 # 4. What should we buy, and what does the saving really consist of?
 corepair cost --pricing pricing.yaml --units 16 --base-units 8 \
@@ -88,15 +86,34 @@ corepair cost --pricing pricing.yaml --units 16 --base-units 8 \
 ```
 
 On OpenShift, `--prometheus` points at the thanos-querier route with
-`export PROM_TOKEN=$(oc whoami -t)`.
+`export PROM_TOKEN=$(oc whoami -t)`. That token carries all your rights in the
+cluster, so it is only sent over https (or to localhost). For a private CA use
+`--ca-file`, not `--insecure`.
 
 Every command reads and writes nothing but its own files. `corepair` has no
 cluster-side component and needs only read access.
 
+The count comes from `plan`: it sizes nodes for the waves in your plan file. With
+`--snapshot-in` it starts from the workloads that already run (those in `kube-*`
+and `openshift-*` namespaces are left out), without it only the plan counts. For
+bare metal use `--unit bare_metal`, with `--max-cores-per-unit` if your
+entitlement has a core cap, and give the result to `cost --model bare_metal
+--units`. Physical cores are taken to be half the vCPU of the node.
+
+Usage that nobody measured is shown as not measured, never as zero. With
+`plan --basis usage` such workloads count with their requests, and the output
+says how many there were.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Done |
+| 1 | `audit --fail-on-findings` found something |
+| 2 | Bad usage, unreadable input, or the cluster or Prometheus did not answer |
+
 ### Snapshots
 
 `--snapshot-out` freezes a measurement so it can be replayed, reviewed, and
-committed alongside the proposal. A licence recommendation built on numbers
+kept with the proposal, in a private place: it names your nodes and workloads. A licence recommendation built on numbers
 nobody else can reproduce is an assertion, not a recommendation.
 
 ## What it knows
@@ -104,11 +121,13 @@ nobody else can reproduce is an assertion, not a recommendation.
 | Rule | Why it matters |
 |---|---|
 | Core-pair = 2 cores = 4 vCPU, rounded up **per node** | Node shape drives cost independently of workload |
-| Control-plane nodes are exempt | Unless the cluster is compact and they are schedulable |
-| Infra nodes are exempt only when labelled **and tainted** | An untainted infra node can run application pods |
+| Control-plane nodes are exempt only while **tainted** | Without a `NoSchedule` or `NoExecute` taint they run application pods, as on a compact cluster |
+| Infra nodes are exempt only when labelled **and tainted** | An untainted infra node can run application pods; `PreferNoSchedule` does not prevent that |
 | Bare-metal is per node, with an optional core cap | Break-even against core-pairs depends entirely on density |
 | Node count is set by whichever resource saturates first | Memory-bound estates get no benefit from CPU-rich nodes, and pay for them |
 | HA spare capacity and headroom are licensed too | The N+1 node is not free |
+| A first purchase in a later year is not a renewal | It gets the first-year discount, on the list price of that year |
+| A prepaid term is paid in its first year | Same total, higher net present value than yearly payments |
 
 Each of these is a unit test in `tests/test_licensing.py`, which doubles as the
 readable specification.

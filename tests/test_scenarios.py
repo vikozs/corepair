@@ -1,7 +1,13 @@
 import pytest
 
 from corepair.models import SubscriptionModel, TermOption
-from corepair.scenarios import Layer, attribute_savings, run_scenario, sensitivity
+from corepair.scenarios import (
+    Layer,
+    attribute_savings,
+    run_layer,
+    run_scenario,
+    sensitivity,
+)
 
 MODEL = SubscriptionModel("core_pair", "core_pair", list_price=1000.0)
 
@@ -91,3 +97,29 @@ def test_sensitivity_is_monotonic():
     costs = [c for _, c in rows]
     assert costs == sorted(costs)
     assert len(rows) == 5
+
+
+def test_first_purchase_in_a_later_year_is_not_a_renewal():
+    t = term(1, 19.0, renewal=12.0)
+    years = run_layer(MODEL, Layer("growth", 1, t, start_year=2), 3)
+    assert [y.unit_price for y in years] == pytest.approx([810.0, 880.0])
+
+
+def test_prepaid_is_paid_in_the_first_year_of_a_commitment():
+    t = term(3, 20.0)
+    t.prepaid = True
+    r = run_scenario("s", MODEL, [Layer("a", 1, t)], 4)
+    # The second commitment counts only the year that is inside the horizon.
+    assert [y.cost for y in r.years] == pytest.approx([2400.0, 0.0, 0.0, 800.0])
+    yearly = run_scenario("s", MODEL, [Layer("a", 1, term(3, 20.0))], 4)
+    assert r.total == pytest.approx(yearly.total)
+    assert r.npv(5.0) > yearly.npv(5.0)
+
+
+def test_shares_need_components_of_one_sign():
+    long = term(3, 24.0, growth=5.0)
+    mixed = attribute_savings(MODEL, 1, term(1, 25.0, growth=5.0), long, 3)
+    assert mixed.total_saving > 0 and mixed.term_effect < 0
+    assert mixed.assumption_driven_pct is None
+    loss = attribute_savings(MODEL, 1, term(1, 30.0), long, 3)
+    assert loss.total_saving < 0 and loss.assumption_driven_pct is None

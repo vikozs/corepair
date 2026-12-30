@@ -66,32 +66,45 @@ class ScenarioResult:
         return max((y.units for y in self.years), default=0)
 
 
-def unit_price(model: SubscriptionModel, term: TermOption, year: int, locked_year: int) -> float:
+def unit_price(model: SubscriptionModel, term: TermOption, year: int, locked_year: int,
+               start_year: int = 1) -> float:
     """Price per unit in a given calendar year.
 
     ``locked_year`` is the year the current commitment started. Inside a
     commitment the price is held; when it lapses, list price has grown by the
-    assumed rate and the renewal discount applies.
+    assumed rate and the renewal discount applies. ``start_year`` is the year of
+    the first purchase: buying for the first time in year 2 is not a renewal.
     """
     years_since_lock = year - locked_year
     grown_list = model.list_price * ((1 + term.annual_list_growth_pct / 100.0) ** (locked_year - 1))
     discount = term.discount_pct
-    if locked_year > 1 and term.renewal_discount_pct is not None:
+    if locked_year > start_year and term.renewal_discount_pct is not None:
         discount = term.renewal_discount_pct
     assert years_since_lock >= 0
     return grown_list * (1 - discount / 100.0)
 
 
+def commitment_start(year: int, years: int, start_year: int = 1) -> int:
+    """First year of the commitment that covers ``year``."""
+    return year - (year - start_year) % years
+
+
 def run_layer(model: SubscriptionModel, layer: Layer, horizon: int) -> list[YearCost]:
+    """Cost per year. A prepaid commitment is paid in full in its first year.
+
+    A commitment that outlives the horizon counts only the years inside it, so
+    that every scenario covers the same period.
+    """
     out: list[YearCost] = []
-    locked_year = layer.start_year
     for year in range(layer.start_year, horizon + 1):
-        if year > locked_year + layer.term.years - 1:
-            locked_year = year  # commitment lapsed, re-price
-        price = unit_price(model, layer.term, year, locked_year)
+        locked_year = commitment_start(year, layer.term.years, layer.start_year)
+        price = unit_price(model, layer.term, year, locked_year, layer.start_year)
+        years_paid = 1
+        if layer.term.prepaid:
+            years_paid = min(layer.term.years, horizon - year + 1) if year == locked_year else 0
         note = "renewal" if locked_year > layer.start_year and year == locked_year else ""
         out.append(YearCost(year=year, units=layer.units, unit_price=price,
-                            cost=price * layer.units, note=note))
+                            cost=price * layer.units * years_paid, note=note))
     return out
 
 
@@ -125,10 +138,17 @@ class Attribution:
     discount_decay_effect: float
 
     @property
-    def assumption_driven_pct(self) -> float:
+    def has_shares(self) -> bool:
+        """Percentages only mean something when every part adds to a saving."""
+        slack = 1e-9 * max(1.0, abs(self.total_saving))
+        return self.total_saving > slack and all(
+            e >= -slack for e in (self.term_effect, self.inflation_effect, self.discount_decay_effect))
+
+    @property
+    def assumption_driven_pct(self) -> Optional[float]:
         """Share of the headline saving that rests on forecasts, not on terms."""
-        if self.total_saving == 0:
-            return 0.0
+        if not self.has_shares:
+            return None
         return 100.0 * (self.inflation_effect + self.discount_decay_effect) / self.total_saving
 
 
