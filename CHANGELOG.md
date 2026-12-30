@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased] 0.2.0
+## [0.2.0] - 2026-12-30
 
 Some numbers change with this version. Rerun counts and cost cases that were made with 0.1.0.
 
